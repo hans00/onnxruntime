@@ -7,8 +7,10 @@
 #include <cmath>
 #include <unordered_map>
 #include <filesystem>
+#include <optional>
 
 #include "common.h"
+#include "plugin_ep_helper.h"
 #include "session_options_helper.h"
 #include "tensor_helper.h"
 #ifdef USE_CUDA
@@ -38,10 +40,11 @@ const std::unordered_map<std::string, ExecutionMode> EXECUTION_MODE_NAME_TO_ID_M
                                                                                       {"parallel", ORT_PARALLEL}};
 
 void ParseExecutionProviders(const Napi::Array epList, Ort::SessionOptions& sessionOptions,
-                             bool& requiresDeviceSerialization) {
+                             ParsedSessionOptions& parsed) {
   for (uint32_t i = 0; i < epList.Length(); i++) {
     Napi::Value epValue = epList[i];
     std::string name;
+    std::optional<Napi::Object> epObject;
     int deviceId = 0;
 #ifdef USE_COREML
     int coreMlFlags = 0;
@@ -60,6 +63,7 @@ void ParseExecutionProviders(const Napi::Array epList, Ort::SessionOptions& sess
                                "] must be either a string or an object with property 'name'.");
     } else {
       auto obj = epValue.As<Napi::Object>();
+      epObject = obj;
       name = obj.Get("name").As<Napi::String>().Utf8Value();
       if (obj.Has("deviceId")) {
         deviceId = obj.Get("deviceId").As<Napi::Number>();
@@ -117,7 +121,7 @@ void ParseExecutionProviders(const Napi::Array epList, Ort::SessionOptions& sess
       }
 #endif
 #ifdef USE_QNN
-      if (name == "qnn") {
+      if (name == "qnn" && !obj.Has("libraryPath")) {
         Napi::Value backend_type = obj.Get("backendType");
         if (!backend_type.IsUndefined()) {
           if (backend_type.IsString()) {
@@ -172,7 +176,7 @@ void ParseExecutionProviders(const Napi::Array epList, Ort::SessionOptions& sess
 #ifdef USE_WEBGPU
     } else if (name == "webgpu") {
       // WebGPU sessions on one device share a WebGpuContext; see device_lock.h.
-      requiresDeviceSerialization = true;
+      parsed.requiresDeviceSerialization = true;
       sessionOptions.AppendExecutionProvider("WebGPU", webgpu_options);
 #endif
 #ifdef USE_COREML
@@ -180,10 +184,12 @@ void ParseExecutionProviders(const Napi::Array epList, Ort::SessionOptions& sess
       Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_CoreML(sessionOptions, coreMlFlags));
 #endif
 #ifdef USE_QNN
-    } else if (name == "qnn") {
+    } else if (name == "qnn" && !(epObject && epObject->Has("libraryPath"))) {
+      // The built-in QNN EP; a 'libraryPath' selects a QNN plugin EP library instead.
       sessionOptions.AppendExecutionProvider("QNN", qnn_options);
 #endif
-    } else {
+    } else if (!TryAppendPluginExecutionProvider(epList.Env(), name, epObject ? &*epObject : nullptr, sessionOptions,
+                                                 parsed.pluginEpNames)) {
       ORT_NAPI_THROW_ERROR(epList.Env(), "Invalid argument: sessionOptions.executionProviders[", i,
                            "] is unsupported: '", name, "'.");
     }
@@ -206,14 +212,14 @@ void IterateExtraOptions(const std::string& prefix, const Napi::Object& obj, Ort
   }
 }
 
-void ParseSessionOptions(const Napi::Object options, Ort::SessionOptions& sessionOptions,
-                         bool& requiresDeviceSerialization, std::vector<std::vector<char>>* externalDataBuffers) {
+void ParseSessionOptions(const Napi::Object options, Ort::SessionOptions& sessionOptions, ParsedSessionOptions& parsed,
+                         std::vector<std::vector<char>>* externalDataBuffers) {
   // Execution provider
   if (options.Has("executionProviders")) {
     auto epsValue = options.Get("executionProviders");
     ORT_NAPI_THROW_TYPEERROR_IF(!epsValue.IsArray(), options.Env(),
                                 "Invalid argument: sessionOptions.executionProviders must be an array.");
-    ParseExecutionProviders(epsValue.As<Napi::Array>(), sessionOptions, requiresDeviceSerialization);
+    ParseExecutionProviders(epsValue.As<Napi::Array>(), sessionOptions, parsed);
   }
 
   // Intra threads number
@@ -429,7 +435,8 @@ void ParsePreferredOutputLocations(const Napi::Object options, const std::vector
       ORT_NAPI_THROW_TYPEERROR_IF(location == DATA_LOCATION_NONE, options.Env(),
                                   "Invalid argument: preferredOutputLocation must be an array or a valid string.");
 
-      if (location == DATA_LOCATION_GPU_BUFFER || location == DATA_LOCATION_ML_TENSOR) {
+      if (location == DATA_LOCATION_GPU_BUFFER || location == DATA_LOCATION_ML_TENSOR ||
+          location == DATA_LOCATION_CPU_PINNED) {
         preferredOutputLocations.resize(outputNames.size(), location);
       }
     } else if (polValue.IsObject()) {

@@ -1,7 +1,13 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-import { Backend, InferenceSession, InferenceSessionHandler, SessionHandler } from 'onnxruntime-common';
+import {
+  Backend,
+  InferenceSession,
+  InferenceSessionHandler,
+  SessionHandler,
+  registerBackend,
+} from 'onnxruntime-common';
 
 import { Binding, binding, initOrt } from './binding';
 
@@ -155,3 +161,27 @@ class OnnxruntimeBackend implements Backend {
 
 export const onnxruntimeBackend = new OnnxruntimeBackend();
 export const listSupportedBackends = binding.listSupportedBackends;
+
+/**
+ * List the devices of every execution provider registered with ONNX Runtime, including plugin EPs.
+ */
+export const getEpDevices = (): Binding.EpDevice[] => {
+  initOrt();
+  return binding.getEpDevices();
+};
+
+/**
+ * Register a plugin execution provider library (e.g. onnxruntime-qnn) under `registrationName`.
+ *
+ * Registering the same name again with the same library is a no-op. A session then selects the EP by its EP name
+ * (or its alias, e.g. 'qnn') in `executionProviders`. Registration lasts for the life of the process.
+ */
+export const registerExecutionProviderLibrary = (registrationName: string, libraryPath: string): void => {
+  initOrt();
+  binding.registerExecutionProviderLibrary(registrationName, libraryPath);
+  const epNames = new Set(binding.getEpDevices().map((device) => device.epName));
+  epNames.add(registrationName);
+  for (const epName of epNames) {
+    registerBackend(epName, onnxruntimeBackend, 100);
+  }
+};

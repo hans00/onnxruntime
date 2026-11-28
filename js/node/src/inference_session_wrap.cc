@@ -9,9 +9,11 @@
 #include "inference_session_wrap.h"
 #include "ort_instance_data.h"
 #include "ort_singleton_data.h"
+#include "plugin_ep_helper.h"
 #include "run_options_helper.h"
 #include "session_options_helper.h"
 #include "tensor_helper.h"
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -41,7 +43,7 @@ ModelBufferView GetModelBufferView(Napi::ArrayBuffer buffer, int64_t byteOffset,
 
 }  // namespace
 
-std::shared_ptr<SessionCore> SessionCore::Create(bool requiresDeviceSerialization,
+std::shared_ptr<SessionCore> SessionCore::Create(const ParsedSessionOptions& parsed,
                                                  std::shared_ptr<EpContextDataReadState> epContextDataReadState) {
   auto core = std::shared_ptr<SessionCore>(new SessionCore{}, [](SessionCore* core) {
     if (core->requiresDeviceSerialization) {
@@ -51,7 +53,8 @@ std::shared_ptr<SessionCore> SessionCore::Create(bool requiresDeviceSerializatio
       delete core;
     }
   });
-  core->requiresDeviceSerialization = requiresDeviceSerialization;
+  core->requiresDeviceSerialization = parsed.requiresDeviceSerialization;
+  core->pluginEpNames = parsed.pluginEpNames;
   core->epContextDataReadState = std::move(epContextDataReadState);
   return core;
 }
@@ -93,12 +96,12 @@ void SessionCore::ReadSessionMetadata() {
 class LoadModelWorker : public Napi::AsyncWorker {
  public:
   LoadModelWorker(Napi::Env env, InferenceSessionWrap& wrap, const Napi::Object self, const Napi::Object options,
-                  Ort::SessionOptions&& sessionOptions, bool requiresDeviceSerialization,
+                  Ort::SessionOptions&& sessionOptions, ParsedSessionOptions&& parsed,
                   std::shared_ptr<EpContextDataReadState> epContextDataReadState,
                   std::vector<std::vector<char>>&& externalDataBuffers)
       : Napi::AsyncWorker{env, "onnxruntime.InferenceSession.loadModel"},
         wrap_{wrap},
-        requiresDeviceSerialization_{requiresDeviceSerialization},
+        parsed_{std::move(parsed)},
         selfRef_{Napi::Persistent(self)},
         optionsRef_{Napi::Persistent(options)},
         externalDataBuffers_{std::move(externalDataBuffers)},
@@ -142,8 +145,8 @@ class LoadModelWorker : public Napi::AsyncWorker {
         return;
       }
 
-      core_ = SessionCore::Create(requiresDeviceSerialization_, epContextDataReadState_);
-      DeviceLock deviceLock{requiresDeviceSerialization_};
+      core_ = SessionCore::Create(parsed_, epContextDataReadState_);
+      DeviceLock deviceLock{parsed_.requiresDeviceSerialization};
       if (useModelBuffer_) {
         core_->session = Ort::Session(ortObjects->env, modelData_, modelDataLength_, sessionOptions_);
       } else {
@@ -195,7 +198,7 @@ class LoadModelWorker : public Napi::AsyncWorker {
   void ReleaseNativeSession() noexcept { core_.reset(); }
 
   InferenceSessionWrap& wrap_;
-  const bool requiresDeviceSerialization_;
+  const ParsedSessionOptions parsed_;
 
   // Keeps the wrapper object and options object alive until the worker completes.
   Napi::ObjectReference selfRef_;
@@ -245,6 +248,9 @@ Napi::Object InferenceSessionWrap::Init(Napi::Env env, Napi::Object exports) {
   Napi::Function initOrtOnce = Napi::Function::New(env, InferenceSessionWrap::InitOrtOnce);
   exports.Set("initOrtOnce", initOrtOnce);
 
+  exports.Set("registerExecutionProviderLibrary", Napi::Function::New(env, RegisterExecutionProviderLibraryBinding));
+  exports.Set("getEpDevices", Napi::Function::New(env, GetEpDevicesBinding));
+
   return exports;
 }
 
@@ -275,6 +281,14 @@ InferenceSessionWrap::~InferenceSessionWrap() {
 void InferenceSessionWrap::AdoptLoadedSession(std::shared_ptr<SessionCore> core, const Napi::Object options) {
   // Still unpublished, so it can be completed here.
   ParsePreferredOutputLocations(options, core->outputNames, core->preferredOutputLocations);
+  const auto& locations = core->preferredOutputLocations;
+  if (std::find(locations.begin(), locations.end(), DATA_LOCATION_CPU_PINNED) != locations.end()) {
+    // Looked up after the session is created: an EP may only add the memory once a session enables it.
+    core->pinnedMemoryInfo = FindHostAccessibleMemoryInfo(core->pluginEpNames);
+    ORT_NAPI_THROW_ERROR_IF(core->pinnedMemoryInfo == nullptr, options.Env(),
+                            "preferredOutputLocation 'cpu-pinned' requires a plugin execution provider with "
+                            "host-accessible memory (QNN: enableHtpSharedMemoryAllocator).");
+  }
   this->core_ = std::move(core);
 
   this->loading_ = false;
@@ -298,7 +312,7 @@ void InferenceSessionWrap::ReleaseEpContextDataReadState() noexcept {
 Napi::Value InferenceSessionWrap::LoadModelSynchronously(const Napi::CallbackInfo& info, bool isModelPath,
                                                          const Napi::Object& options,
                                                          Ort::SessionOptions&& sessionOptions,
-                                                         bool requiresDeviceSerialization) {
+                                                         ParsedSessionOptions&& parsed) {
   Napi::Env env = info.Env();
   auto deferred = Napi::Promise::Deferred::New(env);
   this->loading_ = true;
@@ -307,10 +321,10 @@ Napi::Value InferenceSessionWrap::LoadModelSynchronously(const Napi::CallbackInf
     auto* ortObjects = OrtSingletonData::GetOrtObjects();
     ORT_NAPI_THROW_ERROR_IF(ortObjects == nullptr, env, "ONNX Runtime is not initialized.");
 
-    auto core = SessionCore::Create(requiresDeviceSerialization, nullptr);
+    auto core = SessionCore::Create(parsed, nullptr);
     {
       // Blocks this thread while another session on the device runs, as session creation does in any case.
-      DeviceLock deviceLock{requiresDeviceSerialization};
+      DeviceLock deviceLock{parsed.requiresDeviceSerialization};
       if (isModelPath) {
         auto value = info[0].As<Napi::String>();
 #ifdef _WIN32
@@ -371,18 +385,18 @@ Napi::Value InferenceSessionWrap::LoadModel(const Napi::CallbackInfo& info) {
     Ort::SessionOptions sessionOptions;
     ParseEpContextDataReadOptions(options, sessionOptions, this->epContextDataReadState_);
 
-    bool requiresDeviceSerialization = false;
+    ParsedSessionOptions parsed;
     if (!this->epContextDataReadState_) {
-      ParseSessionOptions(options, sessionOptions, requiresDeviceSerialization);
+      ParseSessionOptions(options, sessionOptions, parsed);
       return scope.Escape(LoadModelSynchronously(info, isModelPath, options, std::move(sessionOptions),
-                                                 requiresDeviceSerialization));
+                                                 std::move(parsed)));
     }
 
     std::vector<std::vector<char>> externalDataBuffers;
-    ParseSessionOptions(options, sessionOptions, requiresDeviceSerialization, &externalDataBuffers);
+    ParseSessionOptions(options, sessionOptions, parsed, &externalDataBuffers);
 
     worker = std::make_unique<LoadModelWorker>(env, *this, info.This().As<Napi::Object>(), options,
-                                               std::move(sessionOptions), requiresDeviceSerialization,
+                                               std::move(sessionOptions), std::move(parsed),
                                                this->epContextDataReadState_, std::move(externalDataBuffers));
 
     if (isModelPath) {
@@ -551,6 +565,9 @@ class RunWorker : public Napi::AsyncWorker {
             } else if (outputs_[i].tensor.IsEmpty() &&
                        core_->preferredOutputLocations[outputs_[i].index] == DATA_LOCATION_GPU_BUFFER) {
               ioBinding.BindOutput(outputNames_[i], gpuBufferMemoryInfo_);
+            } else if (outputs_[i].tensor.IsEmpty() &&
+                       core_->preferredOutputLocations[outputs_[i].index] == DATA_LOCATION_CPU_PINNED) {
+              ioBinding.BindOutput(outputNames_[i], core_->pinnedMemoryInfo);
             } else {
               ioBinding.BindOutput(outputNames_[i], cpuMemoryInfo_);
             }
@@ -736,7 +753,13 @@ Napi::Value InferenceSessionWrap::ListSupportedBackends(const Napi::CallbackInfo
 #endif
 #ifdef USE_QNN
   result.Set(result.Length(), createObject("qnn", true));
+#else
+  result.Set(result.Length(), createObject("qnn", false));
 #endif
+  // Plugin EPs, loaded from their own library when a session requests them.
+  result.Set(result.Length(), createObject("QNNExecutionProvider", false));
+  result.Set(result.Length(), createObject("neuropilot", false));
+  result.Set(result.Length(), createObject("NeuroPilotExecutionProvider", false));
 
   return scope.Escape(result);
 }

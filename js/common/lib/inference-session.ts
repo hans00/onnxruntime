@@ -180,7 +180,9 @@ export declare namespace InferenceSession {
      * Specify string as a preferred data location for all outputs, or an object that use output names as keys and a
      * preferred data location as corresponding values.
      *
-     * This setting is available only in ONNXRuntime Web for WebGL and WebGPU EP.
+     * This setting is available in ONNXRuntime Web for WebGL and WebGPU EP, and in ONNXRuntime Node.js binding for
+     * WebGPU EP ('gpu-buffer') and for plugin EPs with host-accessible memory ('cpu-pinned', e.g. QNN with
+     * `enableHtpSharedMemoryAllocator`).
      */
     preferredOutputLocation?: OnnxValueDataLocation | { readonly [outputName: string]: OnnxValueDataLocation };
 
@@ -232,18 +234,40 @@ export declare namespace InferenceSession {
     webgpu: WebGpuExecutionProviderOption;
     webnn: WebNNExecutionProviderOption;
     qnn: QnnExecutionProviderOption;
+    neuropilot: NeuroPilotExecutionProviderOption;
     xnnpack: XnnpackExecutionProviderOption;
   }
 
   type ExecutionProviderName = keyof ExecutionProviderOptionMap;
   type ExecutionProviderConfig =
     | ExecutionProviderOptionMap[ExecutionProviderName]
+    | PluginExecutionProviderOption
     | ExecutionProviderOption
     | ExecutionProviderName
     | string;
 
   export interface ExecutionProviderOption {
     readonly name: string;
+  }
+  /**
+   * A plugin execution provider: an EP shipped as a separate library and registered with
+   * `RegisterExecutionProviderLibrary` (ONNXRuntime Node.js binding).
+   *
+   * `name` is an alias ('qnn', 'neuropilot') or an EP name (e.g. 'QNNExecutionProvider'). Other keys are passed to
+   * the EP as options, converted from camelCase to snake_case; booleans become '1' / '0'.
+   */
+  export interface PluginExecutionProviderOption extends ExecutionProviderOption {
+    /**
+     * Path of the EP library, registered under the EP name unless already registered. If omitted, an EP that is
+     * not registered yet is loaded by its default library file name through the platform's library search path.
+     */
+    libraryPath?: string;
+    /**
+     * The kind of EP device to run on. By default the most specialized device the EP offers (npu, then gpu, then
+     * cpu); for QNN, the device of `backendType` / `backendPath`.
+     */
+    deviceType?: 'cpu' | 'gpu' | 'npu';
+    readonly [option: string]: string | number | boolean | undefined;
   }
   export interface CpuExecutionProviderOption extends ExecutionProviderOption {
     readonly name: 'cpu';
@@ -445,8 +469,12 @@ export declare namespace InferenceSession {
 
   // #endregion
 
-  export interface QnnExecutionProviderOption extends ExecutionProviderOption {
+  export interface QnnExecutionProviderOption extends PluginExecutionProviderOption {
     readonly name: 'qnn';
+    /**
+     * Allocate in HTP shared memory, which enables `preferredOutputLocation: 'cpu-pinned'` (QNN plugin EP).
+     */
+    enableHtpSharedMemoryAllocator?: boolean;
     /**
      * Specify the QNN backend type. E.g., 'cpu' or 'htp'.
      * Mutually exclusive with `backendPath`.
@@ -465,6 +493,9 @@ export declare namespace InferenceSession {
      * @default true
      */
     enableFp16Precision?: boolean;
+  }
+  export interface NeuroPilotExecutionProviderOption extends PluginExecutionProviderOption {
+    readonly name: 'neuropilot';
   }
   export interface CoreMLExecutionProviderOption extends ExecutionProviderOption {
     readonly name: 'coreml';

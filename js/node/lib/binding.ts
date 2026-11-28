@@ -53,6 +53,17 @@ export declare namespace Binding {
     name: string;
     bundled: boolean;
   }
+
+  export interface EpDevice {
+    epName: string;
+    epVendor: string;
+    deviceType: 'cpu' | 'gpu' | 'npu' | 'unknown';
+    vendor: string;
+    vendorId: number;
+    deviceId: number;
+    /** Whether the device offers memory the CPU can access directly, used for 'cpu-pinned' outputs. */
+    hostAccessibleMemory: boolean;
+  }
 }
 
 // export native binding
@@ -63,6 +74,8 @@ export const binding =
     InferenceSession: Binding.InferenceSessionConstructor;
     listSupportedBackends: () => Binding.SupportedBackend[];
     initOrtOnce: (logLevel: number, tensorConstructor: TensorConstructor, isMainThread: boolean) => void;
+    registerExecutionProviderLibrary: (registrationName: string, libraryPath: string) => void;
+    getEpDevices: () => Binding.EpDevice[];
     /** @internal Native callback bridge used by binding tests, not a supported API. */
     // eslint-disable-next-line @typescript-eslint/naming-convention
     __testEpContextDataReadCallback: (

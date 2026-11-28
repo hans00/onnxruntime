@@ -2,7 +2,8 @@
 // Licensed under the MIT License.
 
 export * from 'onnxruntime-common';
-export { listSupportedBackends } from './backend';
+export { listSupportedBackends, getEpDevices, registerExecutionProviderLibrary } from './backend';
+export type { Binding } from './binding';
 import { registerBackend, env } from 'onnxruntime-common';
 import { version } from './version';
 import { onnxruntimeBackend, listSupportedBackends } from './backend';

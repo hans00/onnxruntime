@@ -58,6 +58,34 @@ npm install onnxruntime-node --onnxruntime-node-install=skip
 
 ~~You can also use this flag to specify the version of the CUDA: (v11 or v12)~~ CUDA v11 is no longer supported since v1.22.
 
+# Plugin Execution Providers
+
+EPs shipped as their own library (e.g. [onnxruntime-qnn](https://github.com/onnxruntime/onnxruntime-qnn),
+[onnxruntime-ep-neuropilot](https://github.com/onnxruntime/onnxruntime-ep-neuropilot)) are registered with
+ONNX Runtime and then selected by name. `'qnn'` and `'neuropilot'` are aliases of `QNNExecutionProvider` and
+`NeuroPilotExecutionProvider`, whose libraries are loaded by their default file name when not registered yet.
+
+```js
+const ort = require('onnxruntime-node');
+
+// optional: register explicitly, or pass `libraryPath` in the EP options instead
+ort.registerExecutionProviderLibrary('QNNExecutionProvider', '/opt/qnn/libonnxruntime_providers_qnn.so');
+console.log(ort.getEpDevices());
+
+const session = await ort.InferenceSession.create('model.onnx', {
+  executionProviders: [{ name: 'qnn', backendType: 'htp', enableHtpSharedMemoryAllocator: true }],
+  preferredOutputLocation: 'cpu-pinned',
+});
+```
+
+Other EP options are passed to the EP with their names converted from camelCase to snake_case (booleans become
+`'1'` / `'0'`). `deviceType` (`'npu'`, `'gpu'` or `'cpu'`) selects the EP device.
+
+`preferredOutputLocation: 'cpu-pinned'` (for all outputs, or per output name) allocates outputs in memory of the EP
+that the CPU can access directly, such as QNN HTP shared memory. Such outputs are Tensors with location
+`'cpu-pinned'` whose `data` reads that memory without a copy (in Electron, a copy taken when the run completed).
+Feeding them back as inputs, e.g. a KV cache, passes the EP its own memory, without a copy in either direction.
+
 ## License
 
 License information can be found [here](https://github.com/microsoft/onnxruntime/blob/main/README.md#license).

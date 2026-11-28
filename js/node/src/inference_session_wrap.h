@@ -12,6 +12,7 @@
 
 #include "ep_context_data_read_helper.h"
 #include "ort_singleton_data.h"
+#include "session_options_helper.h"
 
 // LoadModelWorker performs the native session construction off the JavaScript thread.
 class LoadModelWorker;
@@ -24,8 +25,8 @@ class LoadModelWorker;
  * the session is published, so runs read it from worker threads without synchronization.
  */
 struct SessionCore {
-  // Creates an empty core, deleted under the DeviceLock if `requiresDeviceSerialization`.
-  static std::shared_ptr<SessionCore> Create(bool requiresDeviceSerialization,
+  // Creates an empty core, deleted under the DeviceLock if `parsed.requiresDeviceSerialization`.
+  static std::shared_ptr<SessionCore> Create(const ParsedSessionOptions& parsed,
                                              std::shared_ptr<EpContextDataReadState> epContextDataReadState);
 
   // Keeps ORT initialized for as long as the session can be released, which may be after the environment cleanup
@@ -45,6 +46,11 @@ struct SessionCore {
   std::vector<Ort::TypeInfo> outputTypes;
   // Empty unless the session binds its outputs through IoBinding.
   std::vector<int> preferredOutputLocations;
+  // EP names of the plugin execution providers the session uses.
+  std::vector<std::string> pluginEpNames;
+  // Where 'cpu-pinned' outputs are allocated: host-accessible memory of one of the session's plugin EPs. Owned by
+  // the EP device, which is never unregistered. Null unless an output prefers 'cpu-pinned'.
+  const OrtMemoryInfo* pinnedMemoryInfo{nullptr};
 
   // Reads names, types and the CPU allocator from `session`.
   void ReadSessionMetadata();
@@ -93,7 +99,7 @@ class InferenceSessionWrap : public Napi::ObjectWrap<InferenceSessionWrap> {
 
   Napi::Value LoadModelSynchronously(const Napi::CallbackInfo& info, bool isModelPath,
                                      const Napi::Object& options, Ort::SessionOptions&& sessionOptions,
-                                     bool requiresDeviceSerialization);
+                                     ParsedSessionOptions&& parsed);
 
   // following functions have to be called after model is loaded.
 
@@ -132,7 +138,7 @@ class InferenceSessionWrap : public Napi::ObjectWrap<InferenceSessionWrap> {
   Napi::Value EndProfiling(const Napi::CallbackInfo& info);
 
   // Take over a loaded session. Runs on the JavaScript thread.
-  // @throw Napi::Error if the preferred output locations are invalid.
+  // @throw Napi::Error if the preferred output locations are invalid, or 'cpu-pinned' has no memory to use.
   void AdoptLoadedSession(std::shared_ptr<SessionCore> core, const Napi::Object options);
 
   // Reset the session state after a failed load. Runs on the JavaScript thread.

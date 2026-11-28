@@ -5,17 +5,24 @@
 
 #include <napi.h>
 
+#include <string>
 #include <vector>
 
 namespace Ort {
 struct SessionOptions;
 }
 
+// What parsing the session options found out about the session beyond the native SessionOptions.
+struct ParsedSessionOptions {
+  // Set if a requested execution provider has device state shared across sessions, so that all work on the session
+  // has to hold the DeviceLock.
+  bool requiresDeviceSerialization{false};
+  // EP names of the plugin execution providers the session uses.
+  std::vector<std::string> pluginEpNames;
+};
+
 // parse a Javascript session options object and fill the native SessionOptions object.
-// 'requiresDeviceSerialization' is set if a requested execution provider has device state shared across sessions,
-// so that all work on the session has to hold the DeviceLock.
-void ParseSessionOptions(const Napi::Object options, Ort::SessionOptions& sessionOptions,
-                         bool& requiresDeviceSerialization,
+void ParseSessionOptions(const Napi::Object options, Ort::SessionOptions& sessionOptions, ParsedSessionOptions& parsed,
                          std::vector<std::vector<char>>* externalDataBuffers = nullptr);
 
 // parse a Javascript session options object and prepare the preferred output locations.

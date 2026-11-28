@@ -22,6 +22,7 @@ require('./unittests/lib/tensor');
 // API tests
 require('./api/simple-api-tests');
 require('./api/inference-session-run');
+require('./api/plugin-ep');
 require('./api/worker-test');
 
 // standalone tests
