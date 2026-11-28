@@ -433,7 +433,8 @@ Status mha_varlen_fwd(const cudaDeviceProp& dprops,
 }
 
 bool is_supported(const cudaDeviceProp& dprops, size_t head_size, size_t num_heads, size_t num_heads_k) {
-  return (dprops.major >= 8) && (head_size % 8 == 0) && (head_size <= 256) && (num_heads % num_heads_k == 0);
+  return (dprops.major >= 8) && (head_size % 8 == 0) &&
+         (head_size <= kFlashAttentionMaxHeadSize) && (num_heads % num_heads_k == 0);
 }
 
 // This API is used when past key and value are present... since cached, these are assumed to have sequence length
@@ -475,7 +476,8 @@ Status mha_fwd_kvcache(const cudaDeviceProp& dprops,
                        bool is_rotary_interleaved,
                        bool is_packed_qkv,
                        int max_num_blocks_per_seq,
-                       int page_block_size) {
+                       int page_block_size,
+                       const int* seqused_q) {
   auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
   const int head_size_rounded = head_size <= 192 ? round_multiple(head_size, 32) : 256;
   const int seqlen_q_rounded = round_multiple(seqlen_q, 128);
@@ -552,6 +554,7 @@ Status mha_fwd_kvcache(const cudaDeviceProp& dprops,
   }
 
   params.is_seqlens_k_cumulative = seqlens_k_ == nullptr;
+  params.seqused_q = seqused_q;
   if (seqlens_k_ != nullptr) {
     params.cu_seqlens_k = static_cast<int*>(seqlens_k_);
   }
