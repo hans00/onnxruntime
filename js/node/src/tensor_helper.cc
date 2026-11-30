@@ -184,17 +184,13 @@ Napi::ArrayBuffer CreateOutputArrayBuffer(Napi::Env env, Ort::Value&& value) {
 }
 
 /**
- * 'cpu-pinned' tensors: outputs in an EP's host-accessible memory (e.g. QNN HTP shared memory).
+ * 'cpu-pinned' tensors: outputs allocated in an EP's host-accessible memory (e.g. QNN HTP shared memory).
  *
- * Fed back as an input, such a tensor has to reach ORT as the EP's own memory, not as a CPU copy, or the EP falls
- * back to copying it. Every pinned Tensor carries a lease (an external holding its DeviceValue) under
- * PINNED_VALUE_KEY. Its data is an external ArrayBuffer over the same memory when the runtime allows external
- * buffers; such buffers are also found by address, so a Tensor rebuilt over the same data still binds in place.
- * Where external buffers are refused (Electron), data is a copy taken when the run completed, and only the lease
- * binds the original memory.
+ * Such a Tensor is an ordinary CPU Tensor whose data is an external ArrayBuffer over that memory, owned by the
+ * Javascript side: the memory is released when the ArrayBuffer is collected. Fed back as an input or a preallocated
+ * output, it has to reach ORT as the EP's own memory, so every buffer is registered by address and found again from
+ * the Tensor's data. Where external buffers are refused (Electron), no output is pinned.
  */
-constexpr const char* PINNED_VALUE_KEY = "onnxruntime.pinnedValue";
-
 std::mutex pinned_values_mutex;
 std::unordered_map<const void*, std::weak_ptr<DeviceValue>> pinned_values;
 
@@ -212,31 +208,25 @@ void ReleasePinnedArrayBuffer(napi_env, void*, void* hint) {
   }
 }
 
+// Returns an external ArrayBuffer over `deviceValue`, or an empty one if the runtime refuses external buffers.
 Napi::ArrayBuffer CreatePinnedArrayBuffer(Napi::Env env, const DeviceValuePtr& deviceValue) {
   Ort::Value& value = deviceValue->value;
   const size_t byteLength = value.GetTensorSizeInBytes();
-  if (byteLength > 0 && !external_array_buffers_refused.load(std::memory_order_relaxed)) {
-    void* data = value.GetTensorMutableRawData();
-    std::unique_ptr<PinnedArrayBuffer> buffer{new PinnedArrayBuffer{deviceValue, data}};
-    napi_value arrayBuffer = nullptr;
-    napi_status status =
-        napi_create_external_arraybuffer(env, data, byteLength, ReleasePinnedArrayBuffer, buffer.get(), &arrayBuffer);
-    if (status == napi_ok) {
-      buffer.release();
-      std::lock_guard<std::mutex> lock(pinned_values_mutex);
-      pinned_values[data] = deviceValue;
-      return Napi::ArrayBuffer(env, arrayBuffer);
-    }
+  void* data = value.GetTensorMutableRawData();
+  std::unique_ptr<PinnedArrayBuffer> buffer{new PinnedArrayBuffer{deviceValue, data}};
+  napi_value arrayBuffer = nullptr;
+  napi_status status =
+      napi_create_external_arraybuffer(env, data, byteLength, ReleasePinnedArrayBuffer, buffer.get(), &arrayBuffer);
+  if (status != napi_ok) {
     if (status == napi_no_external_buffers_allowed) {
       external_array_buffers_refused.store(true, std::memory_order_relaxed);
     }
+    return Napi::ArrayBuffer();
   }
-
-  auto arrayBuffer = Napi::ArrayBuffer::New(env, byteLength);
-  if (byteLength > 0) {
-    memcpy(arrayBuffer.Data(), value.GetTensorRawData(), byteLength);
-  }
-  return arrayBuffer;
+  buffer.release();
+  std::lock_guard<std::mutex> lock(pinned_values_mutex);
+  pinned_values[data] = deviceValue;
+  return Napi::ArrayBuffer(env, arrayBuffer);
 }
 
 bool MatchesPinnedValue(const DeviceValuePtr& deviceValue, ONNXTensorElementDataType type,
@@ -248,17 +238,10 @@ bool MatchesPinnedValue(const DeviceValuePtr& deviceValue, ONNXTensorElementData
   return info.GetElementType() == type && info.GetShape() == dims;
 }
 
-// Finds the DeviceValue of a 'cpu-pinned' Tensor created by this binding, or returns null for other pinned data.
-DeviceValuePtr FindPinnedValue(Napi::Env env, Napi::Object tensorObject, ONNXTensorElementDataType type,
+// Finds the DeviceValue whose memory a 'cpu-pinned' Tensor's data covers exactly, with the same type and shape.
+// Returns null for any other data, including pinned buffers this binding did not allocate.
+DeviceValuePtr FindPinnedValue(Napi::Object tensorObject, ONNXTensorElementDataType type,
                                const std::vector<int64_t>& dims) {
-  auto lease = tensorObject.Get(Napi::Symbol::For(env, PINNED_VALUE_KEY));
-  if (lease.IsExternal()) {
-    auto* deviceValue = lease.As<Napi::External<DeviceValuePtr>>().Data();
-    if (deviceValue != nullptr && MatchesPinnedValue(*deviceValue, type, dims)) {
-      return *deviceValue;
-    }
-  }
-
   auto data = tensorObject.Get("data");
   if (!data.IsTypedArray()) {
     return nullptr;
@@ -383,7 +366,7 @@ NapiTensor NapiValueToOrtValue(Napi::Env env, Napi::Value value, bool is_preallo
     ONNXTensorElementDataType elemType = v->second;
 
     if (tensorLocation == DATA_LOCATION_CPU_PINNED) {
-      if (auto pinned = FindPinnedValue(env, tensorObject, elemType, dims)) {
+      if (auto pinned = FindPinnedValue(tensorObject, elemType, dims)) {
         // A view with the EP's own memory info, so the EP sees its memory and uses it in place.
         result.device_value = std::move(pinned);
         Ort::Value& owned = result.device_value->value;
@@ -531,8 +514,7 @@ Napi::Value OrtValueToNapiValue(Napi::Env env, Ort::Value&& value, const std::sh
                      memoryInfo.GetAllocatorName() == "WebGPU_Buf";
   bool isPinned = !isGpuBuffer && session != nullptr &&
                   memoryInfo.GetDeviceMemoryType() == OrtDeviceMemoryType_HOST_ACCESSIBLE &&
-                  elemType != ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING &&
-                  DATA_TYPE_TYPEDARRAY_MAP[elemType] != std::underlying_type_t<napi_typedarray_type>(-1);
+                  CanCreatePinnedTensor(elemType);
 
   // size
   auto size = tensorTypeAndShapeInfo.GetElementCount();
@@ -600,23 +582,23 @@ Napi::Value OrtValueToNapiValue(Napi::Env env, Ort::Value&& value, const std::sh
     } else if (isPinned) {
       // The memory belongs to an allocator of the session's EP, so it keeps the session alive (see DeviceValue).
       auto deviceValue = MakeDeviceValue(std::move(value), session);
-      auto data = CreateTypedArrayForTensor(env, elemType, size, CreatePinnedArrayBuffer(env, deviceValue));
-
-      // new Tensor({ location: 'cpu-pinned', type, data, dims })
-      auto params = Napi::Object::New(env);
-      params.Set("location", "cpu-pinned");
-      params.Set("type", type);
-      params.Set("data", data);
-      params.Set("dims", dims);
-      auto tensor = OrtInstanceData::TensorConstructor(env).New({params});
-
-      auto lease = std::make_unique<DeviceValuePtr>(std::move(deviceValue));
-      auto leaseValue = Napi::External<DeviceValuePtr>::New(env, lease.get(),
-                                                            [](Napi::Env, DeviceValuePtr* p) { delete p; });
-      lease.release();
-      tensor.DefineProperty(
-          Napi::PropertyDescriptor::Value(Napi::Symbol::For(env, PINNED_VALUE_KEY), leaseValue, napi_default));
-      return scope.Escape(tensor);
+      auto arrayBuffer = CreatePinnedArrayBuffer(env, deviceValue);
+      if (!arrayBuffer.IsEmpty()) {
+        // new Tensor({ location: 'cpu-pinned', type, data, dims })
+        auto params = Napi::Object::New(env);
+        params.Set("location", "cpu-pinned");
+        params.Set("type", type);
+        params.Set("data", CreateTypedArrayForTensor(env, elemType, size, arrayBuffer));
+        params.Set("dims", dims);
+        return scope.Escape(OrtInstanceData::TensorConstructor(env).New({params}));
+      }
+      // Not exposable as pinned memory: a 'cpu' Tensor with a copy.
+      auto copy = Napi::ArrayBuffer::New(env, deviceValue->value.GetTensorSizeInBytes());
+      if (copy.ByteLength() > 0) {
+        memcpy(copy.Data(), deviceValue->value.GetTensorRawData(), copy.ByteLength());
+      }
+      return scope.Escape(
+          OrtInstanceData::TensorConstructor(env).New({type, CreateTypedArrayForTensor(env, elemType, size, copy), dims}));
     } else {
       auto arrayBuffer = CreateOutputArrayBuffer(env, std::move(value));
       napi_value typedArrayData;
@@ -631,4 +613,26 @@ Napi::Value OrtValueToNapiValue(Napi::Env env, Ort::Value&& value, const std::sh
                                     dims}));
     }
   }
+}
+
+bool CanCreatePinnedTensor(ONNXTensorElementDataType type) {
+  return type != ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING && static_cast<size_t>(type) < ONNX_TENSOR_ELEMENT_DATA_TYPE_COUNT &&
+         DATA_TYPE_ID_TO_NAME_MAP[type] != nullptr &&
+         DATA_TYPE_TYPEDARRAY_MAP[type] != std::underlying_type_t<napi_typedarray_type>(-1);
+}
+
+bool PinnedArrayBuffersAvailable() { return !external_array_buffers_refused.load(std::memory_order_relaxed); }
+
+bool PinnedArrayBuffersAvailable(Napi::Env env) {
+  static std::once_flag probed;
+  std::call_once(probed, [env] {
+    // Electron (since its V8 memory cage) refuses external ArrayBuffers unless built otherwise; find out up front.
+    static char probe = 0;
+    napi_value arrayBuffer = nullptr;
+    if (napi_create_external_arraybuffer(env, &probe, 1, nullptr, nullptr, &arrayBuffer) ==
+        napi_no_external_buffers_allowed) {
+      external_array_buffers_refused.store(true, std::memory_order_relaxed);
+    }
+  });
+  return PinnedArrayBuffersAvailable();
 }

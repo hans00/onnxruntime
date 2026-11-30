@@ -281,13 +281,41 @@ InferenceSessionWrap::~InferenceSessionWrap() {
 void InferenceSessionWrap::AdoptLoadedSession(std::shared_ptr<SessionCore> core, const Napi::Object options) {
   // Still unpublished, so it can be completed here.
   ParsePreferredOutputLocations(options, core->outputNames, core->preferredOutputLocations);
-  const auto& locations = core->preferredOutputLocations;
+  auto& locations = core->preferredOutputLocations;
   if (std::find(locations.begin(), locations.end(), DATA_LOCATION_CPU_PINNED) != locations.end()) {
+    // 'cpu-pinned' is a preference. ORT does not move an output into host-accessible memory when it is bound by
+    // memory info (plain CPU memory already satisfies a CPU-type device), so pinned outputs are allocated before the
+    // run, which needs a static shape. Anything else is returned as 'cpu'.
     // Looked up after the session is created: an EP may only add the memory once a session enables it.
-    core->pinnedMemoryInfo = FindHostAccessibleMemoryInfo(core->pluginEpNames);
-    ORT_NAPI_THROW_ERROR_IF(core->pinnedMemoryInfo == nullptr, options.Env(),
-                            "preferredOutputLocation 'cpu-pinned' requires a plugin execution provider with "
-                            "host-accessible memory (QNN: enableHtpSharedMemoryAllocator).");
+    if (PinnedArrayBuffersAvailable(options.Env())) {
+      if (const OrtMemoryInfo* memoryInfo = FindHostAccessibleMemoryInfo(core->pluginEpNames)) {
+        try {
+          core->pinnedAllocator = Ort::Allocator(core->session, memoryInfo);
+        } catch (const std::exception&) {
+          // The session has no allocator for that memory.
+        }
+      }
+    }
+    core->pinnedOutputShapes.resize(locations.size());
+    for (size_t i = 0; i < locations.size(); i++) {
+      if (locations[i] != DATA_LOCATION_CPU_PINNED) {
+        continue;
+      }
+      bool pinned = false;
+      const auto& typeInfo = core->outputTypes[i];
+      if (core->pinnedAllocator && typeInfo.GetONNXType() == ONNX_TYPE_TENSOR) {
+        auto tensorInfo = typeInfo.GetTensorTypeAndShapeInfo();
+        auto shape = tensorInfo.GetShape();
+        pinned = CanCreatePinnedTensor(tensorInfo.GetElementType()) &&
+                 std::all_of(shape.begin(), shape.end(), [](int64_t dim) { return dim >= 0; });
+        if (pinned) {
+          core->pinnedOutputShapes[i] = std::move(shape);
+        }
+      }
+      if (!pinned) {
+        locations[i] = DATA_LOCATION_CPU;
+      }
+    }
   }
   this->core_ = std::move(core);
 
@@ -566,8 +594,12 @@ class RunWorker : public Napi::AsyncWorker {
                        core_->preferredOutputLocations[outputs_[i].index] == DATA_LOCATION_GPU_BUFFER) {
               ioBinding.BindOutput(outputNames_[i], gpuBufferMemoryInfo_);
             } else if (outputs_[i].tensor.IsEmpty() &&
-                       core_->preferredOutputLocations[outputs_[i].index] == DATA_LOCATION_CPU_PINNED) {
-              ioBinding.BindOutput(outputNames_[i], core_->pinnedMemoryInfo);
+                       core_->preferredOutputLocations[outputs_[i].index] == DATA_LOCATION_CPU_PINNED &&
+                       PinnedArrayBuffersAvailable()) {
+              const auto& shape = core_->pinnedOutputShapes[outputs_[i].index];
+              auto type = core_->outputTypes[outputs_[i].index].GetTensorTypeAndShapeInfo().GetElementType();
+              outputValues_[i] = Ort::Value::CreateTensor(core_->pinnedAllocator, shape.data(), shape.size(), type);
+              ioBinding.BindOutput(outputNames_[i], outputValues_[i]);
             } else {
               ioBinding.BindOutput(outputNames_[i], cpuMemoryInfo_);
             }

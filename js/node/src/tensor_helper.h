@@ -55,6 +55,14 @@ void CopyOrtValueToNapiTypedArray(const Ort::Value& value, Napi::Value typed_arr
 // 'session' is the session that produced the value; a gpu-buffer Tensor keeps it alive (see DeviceValue).
 Napi::Value OrtValueToNapiValue(Napi::Env env, Ort::Value&& value, const std::shared_ptr<SessionCore>& session);
 
+// whether an output of `type` can be returned as a 'cpu-pinned' Tensor
+bool CanCreatePinnedTensor(ONNXTensorElementDataType type);
+
+// whether the runtime accepts external ArrayBuffers, which pinned Tensors need (Electron refuses them). The overload
+// with an environment finds out on its first call; the other only reports what is known so far.
+bool PinnedArrayBuffersAvailable(Napi::Env env);
+bool PinnedArrayBuffersAvailable();
+
 enum DataLocation {
   DATA_LOCATION_NONE = 0,
   DATA_LOCATION_CPU = 1,

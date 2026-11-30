@@ -182,7 +182,8 @@ export declare namespace InferenceSession {
      *
      * This setting is available in ONNXRuntime Web for WebGL and WebGPU EP, and in ONNXRuntime Node.js binding for
      * WebGPU EP ('gpu-buffer') and for plugin EPs with host-accessible memory ('cpu-pinned', e.g. QNN with
-     * `enableHtpSharedMemoryAllocator`).
+     * `enableHtpSharedMemoryAllocator`). 'cpu-pinned' is a preference: an output that cannot be allocated in such
+     * memory (no such EP, or a shape that is not fully static) is returned as a 'cpu' Tensor.
      */
     preferredOutputLocation?: OnnxValueDataLocation | { readonly [outputName: string]: OnnxValueDataLocation };
 

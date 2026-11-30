@@ -81,10 +81,26 @@ const session = await ort.InferenceSession.create('model.onnx', {
 Other EP options are passed to the EP with their names converted from camelCase to snake_case (booleans become
 `'1'` / `'0'`). `deviceType` (`'npu'`, `'gpu'` or `'cpu'`) selects the EP device.
 
-`preferredOutputLocation: 'cpu-pinned'` (for all outputs, or per output name) allocates outputs in memory of the EP
+`preferredOutputLocation: 'cpu-pinned'` (for all outputs, or per output name) asks for outputs in memory of the EP
 that the CPU can access directly, such as QNN HTP shared memory. Such outputs are Tensors with location
-`'cpu-pinned'` whose `data` reads that memory without a copy (in Electron, a copy taken when the run completed).
-Feeding them back as inputs, e.g. a KV cache, passes the EP its own memory, without a copy in either direction.
+`'cpu-pinned'` whose `data` is that memory, without a copy. Like a buffer passed to `Tensor.fromPinnedBuffer()`, it
+belongs to the Tensor's data and is released when the data is garbage collected; there is nothing to dispose.
+
+Feeding a pinned output back as an input, e.g. a KV cache, passes the EP its own memory without a copy. Each run
+allocates new pinned outputs, which costs more than it saves on QNN. To reuse memory, pass earlier pinned outputs as
+preallocated outputs, e.g. alternating between two sets in a KV cache loop:
+
+```js
+let past = await session.run(feeds); // allocates
+let next = await session.run({ ...feeds, ...asPastInputs(past) }); // allocates the second set
+for (;;) {
+  [past, next] = [next, await session.run({ ...feeds, ...asPastInputs(next) }, past)]; // writes into `past`
+}
+```
+
+`'cpu-pinned'` is a preference. An output is returned as an ordinary `'cpu'` Tensor when no EP of the session offers
+host-accessible memory (for QNN: `enableHtpSharedMemoryAllocator: true`), when its shape is not fully static (pinned
+outputs are allocated before the run), or where the runtime refuses external ArrayBuffers (Electron).
 
 ## License
 

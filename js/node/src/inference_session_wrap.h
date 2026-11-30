@@ -48,9 +48,11 @@ struct SessionCore {
   std::vector<int> preferredOutputLocations;
   // EP names of the plugin execution providers the session uses.
   std::vector<std::string> pluginEpNames;
-  // Where 'cpu-pinned' outputs are allocated: host-accessible memory of one of the session's plugin EPs. Owned by
-  // the EP device, which is never unregistered. Null unless an output prefers 'cpu-pinned'.
-  const OrtMemoryInfo* pinnedMemoryInfo{nullptr};
+  // Allocates 'cpu-pinned' outputs in host-accessible memory of one of the session's plugin EPs. Null unless an
+  // output is allocated there. Declared after the session, so it is released before it.
+  Ort::Allocator pinnedAllocator{nullptr};
+  // Shape of each output that preferredOutputLocations keeps 'cpu-pinned'; only fully static shapes qualify.
+  std::vector<std::vector<int64_t>> pinnedOutputShapes;
 
   // Reads names, types and the CPU allocator from `session`.
   void ReadSessionMetadata();
@@ -138,7 +140,8 @@ class InferenceSessionWrap : public Napi::ObjectWrap<InferenceSessionWrap> {
   Napi::Value EndProfiling(const Napi::CallbackInfo& info);
 
   // Take over a loaded session. Runs on the JavaScript thread.
-  // @throw Napi::Error if the preferred output locations are invalid, or 'cpu-pinned' has no memory to use.
+  // A 'cpu-pinned' output that cannot be allocated in host-accessible memory falls back to 'cpu'.
+  // @throw Napi::Error if the preferred output locations are invalid.
   void AdoptLoadedSession(std::shared_ptr<SessionCore> core, const Napi::Object options);
 
   // Reset the session state after a failed load. Runs on the JavaScript thread.
